@@ -277,7 +277,13 @@ export function AgentWizard({ isOpen, onClose, onCreated }: AgentWizardProps) {
                     />
                   )}
                   {currentStepId === "identity" && (
-                    <IdentityStep instructions={state.instructions} dispatch={dispatch} />
+                    <IdentityStep
+                      instructions={state.instructions}
+                      dispatch={dispatch}
+                      showName={nameStepId === "identity"}
+                      name={state.name}
+                      showValidation={state.showValidation}
+                    />
                   )}
                   {currentStepId === "skills" && (
                     <SkillsStep selectedSkills={state.selectedSkills} dispatch={dispatch} />
