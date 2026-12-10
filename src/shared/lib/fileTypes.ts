@@ -1,4 +1,4 @@
-import { lookupContentType } from "./utils";
+import { fileExtension, lookupContentType } from "./utils";
 
 // Overrides for two cases:
 // 1. Text/code files where `mime` maps to a wrong binary type
@@ -23,6 +23,8 @@ const MIME_OVERRIDES: Record<string, string> = {
   ".pickle": "application/octet-stream",
   ".sqlite": "application/octet-stream",
   ".db": "application/octet-stream",
+  ".duckdb": "application/octet-stream",
+  ".wal": "application/octet-stream",
   // Scientific / data binaries from the Python stack (numpy, pandas, scipy,
   // sklearn) that `mime` doesn't know — without an override they default to text
   // and get corrupted by the UTF-8 round trip through the sandbox FS.
@@ -39,12 +41,9 @@ const MIME_OVERRIDES: Record<string, string> = {
 };
 
 export function inferContentTypeFromPath(path: string): string | undefined {
-  const lastDot = path.lastIndexOf(".");
-  if (lastDot === -1) {
-    return undefined;
-  }
-
-  const ext = path.slice(lastDot).toLowerCase();
+  const extension = fileExtension(path);
+  if (!extension) return undefined;
+  const ext = `.${extension}`;
   return MIME_OVERRIDES[ext] ?? lookupContentType(ext);
 }
 
@@ -72,7 +71,7 @@ export function isBinaryContentType(contentType?: string): boolean {
 }
 
 /** Match a file against a config type entry — an extension (".eml") or a MIME type ("message/rfc822"). */
-export function fileMatchesType(name: string, type: string, entry: string): boolean {
+function fileMatchesType(name: string, type: string, entry: string): boolean {
   const e = entry.trim().toLowerCase();
   if (!e) return false;
   if (e.startsWith(".")) return name.toLowerCase().endsWith(e);
@@ -86,12 +85,12 @@ export function fileMatchesTypeList(name: string, type: string, list: string[]):
 }
 
 /**
- * Syntax-highlight language id for a file path. Returns the raw extension (shiki
+ * Syntax-highlight language id for a file path. Returns the raw extension (TanStack Highlight
  * accepts extension aliases like `py` / `ts`), with special-cases for the common
  * extensionless build files.
  */
 export function artifactLanguage(path: string): string {
-  const ext = path.split(".").pop()?.toLowerCase() || "";
+  const ext = fileExtension(path);
   const basename = path.split("/").pop()?.toLowerCase() || "";
   if (basename === "dockerfile" || basename.startsWith("dockerfile.")) return "dockerfile";
   if (basename === "makefile" || basename.startsWith("makefile.")) return "makefile";

@@ -1,12 +1,284 @@
 @import "tailwindcss";
 
-/* While dragging a resizable panel, cover the page with a transparent overlay
-   so iframes don't swallow the drag. We intentionally do NOT set
-   `pointer-events: none` on the iframes themselves: toggling that on a
-   sandboxed iframe leaves its compositor scroll/hit-test region stale, so the
-   iframe can't be scrolled afterwards until it reloads (e.g. switching files).
-   The overlay sits above everything; mouse events still bubble to the window
-   listeners that drive the resize. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* WebKit accepts Apple's system text style on desktop and mobile. */
+@custom-variant non-webkit {
+  @supports not (font: -apple-system-body) {
+    @slot;
+  }
+}
+
+/* ─── Mobile shell tokens ────────────────────────────────────────────────────
+   Safe areas (status bar, home indicator) and the floating top-bar region used
+   by every page. `--app-keyboard` tracks the on-screen
+   keyboard height (see useVisualViewport) so fixed bottom chrome rides above it. */
+:root {
+  --safe-top: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-bottom, 0px);
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --app-topbar: calc(var(--safe-top) + 3.75rem);
+  --app-keyboard: 0px;
+  --app-height: 100dvh;
+  --app-viewport-top: 0px;
+
+  /* Liquid-glass material (light). Surfaces reference only these tokens. */
+  --app-bg: #fafafa;
+  --glass-bg: rgba(255, 255, 255, 0.62);
+  --glass-bg-strong: rgba(250, 250, 250, 0.94);
+  --glass-tint: rgba(255, 255, 255, 0.35);
+  --glass-border: rgba(0, 0, 0, 0.08);
+  --glass-hi: rgba(255, 255, 255, 0.95);
+  --glass-shadow: rgba(0, 0, 0, 0.14);
+  --glass-blur: 20px;
+}
+
+@media (min-width: 48rem) {
+  :root {
+    /* Desktop navigation: 42px tabs, 16px vertical padding and a 1px border. */
+    --app-topbar: calc(var(--safe-top) + 3.6875rem);
+  }
+}
+
+/* The keyboard covers the home indicator, so bottom chrome sits flush on it. */
+.keyboard-open {
+  --safe-bottom: 0px;
+}
+
+/* Use on fixed shells, including dialogs portaled outside the application root. */
+@utility app-viewport {
+  top: var(--app-viewport-top);
+  bottom: var(--app-keyboard);
+}
+
+/* iPhone zooms small form controls on focus. Cover landscape and tablets too,
+   without disabling the user's pinch zoom. Keep non-text controls their size. */
+@media (any-pointer: coarse) {
+  textarea,
+  select,
+  input:not(
+    [type="checkbox"],
+    [type="radio"],
+    [type="range"],
+    [type="color"],
+    [type="file"],
+    [type="hidden"],
+    [type="button"],
+    [type="submit"],
+    [type="reset"]
+  ) {
+    font-size: max(16px, 1rem);
+  }
+}
+
+.dark {
+  --app-bg: #0a0a0a;
+  --glass-bg: rgba(32, 32, 34, 0.58);
+  --glass-bg-strong: rgba(18, 18, 20, 0.94);
+  --glass-tint: rgba(255, 255, 255, 0.06);
+  --glass-border: rgba(255, 255, 255, 0.12);
+  --glass-hi: rgba(255, 255, 255, 0.22);
+  --glass-shadow: rgba(0, 0, 0, 0.6);
+}
+
+/* Translucent control surface: blurred, saturated, with a specular top edge.
+   For bars, capsules, the composer and sheets — never for content, never nested. */
+@utility glass {
+  position: relative;
+  isolation: isolate;
+  background: linear-gradient(to bottom, var(--glass-tint), transparent 45%), var(--glass-bg);
+  border: 1px solid var(--glass-border);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(180%);
+  backdrop-filter: blur(var(--glass-blur)) saturate(180%);
+  box-shadow:
+    inset 0 1px 0 var(--glass-hi),
+    0 1px 2px rgba(0, 0, 0, 0.05),
+    0 10px 30px var(--glass-shadow);
+}
+
+/* Denser variant for sheets and the history drawer, where text sits on top. */
+@utility glass-strong {
+  position: relative;
+  isolation: isolate;
+  background: linear-gradient(to bottom, var(--glass-tint), transparent 30%), var(--glass-bg-strong);
+  border: 1px solid var(--glass-border);
+  -webkit-backdrop-filter: blur(28px) saturate(170%);
+  backdrop-filter: blur(28px) saturate(170%);
+  box-shadow:
+    inset 0 1px 0 var(--glass-hi),
+    0 -1px 2px rgba(0, 0, 0, 0.04),
+    0 -16px 40px var(--glass-shadow);
+}
+
+/* Fade that lets content scroll beneath a floating bar: the page colour
+   dissolves into the content, so no hard edge is drawn. */
+@utility scroll-edge-top {
+  pointer-events: none;
+  background: linear-gradient(
+    to bottom,
+    var(--app-bg) 0%,
+    color-mix(in srgb, var(--app-bg) 70%, transparent) 55%,
+    transparent 100%
+  );
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  -webkit-mask-image: linear-gradient(to bottom, black 35%, transparent 100%);
+  mask-image: linear-gradient(to bottom, black 35%, transparent 100%);
+}
+
+@utility scroll-edge-bottom {
+  pointer-events: none;
+  background: linear-gradient(
+    to top,
+    var(--app-bg) 0%,
+    color-mix(in srgb, var(--app-bg) 70%, transparent) 55%,
+    transparent 100%
+  );
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
+  -webkit-mask-image: linear-gradient(to top, black 35%, transparent 100%);
+  mask-image: linear-gradient(to top, black 35%, transparent 100%);
+}
+
+/* Finger feedback instead of hover: a quick squash on press. */
+@utility press {
+  transition:
+    transform 150ms var(--ease-out),
+    opacity 150ms var(--ease-out),
+    background-color 150ms var(--ease-out),
+    color 150ms var(--ease-out);
+  &:active {
+    transform: scale(0.94);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    &:active {
+      transform: none;
+    }
+  }
+}
+
+@media (prefers-contrast: more) {
+  .glass,
+  .glass-strong {
+    background: var(--app-bg);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+::highlight(chat-search) {
+  background-color: #fde68a;
+  color: #171717;
+}
+
+::highlight(chat-change) {
+  color: var(--color-emerald-600);
+}
+
+::highlight(chat-change-fade) {
+  color: color-mix(in oklab, var(--color-emerald-600) 50%, var(--color-neutral-900));
+}
+
+.dark ::highlight(chat-change) {
+  color: var(--color-emerald-400);
+}
+
+.dark ::highlight(chat-change-fade) {
+  color: color-mix(in oklab, var(--color-emerald-400) 50%, var(--color-neutral-200));
+}
+
+/* Global defaults belong in the base layer so component utilities can override them. */
+@layer base {
+  html,
+  body {
+    position: fixed;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+  }
+
+  html {
+    color-scheme: light;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+    @apply bg-neutral-50 dark:bg-neutral-950;
+  }
+
+  .dark {
+    color-scheme: dark;
+  }
+
+  body {
+    min-height: 100dvh;
+    background-color: inherit;
+    @apply text-black dark:text-white;
+  }
+
+  #root {
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  /* Thin scrollbars appear on interaction; chat manages its own scroll anchoring. */
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+    overflow-anchor: none;
+  }
+
+  :hover,
+  :focus-visible,
+  :active {
+    scrollbar-color: rgba(0, 0, 0, 0.25) transparent;
+  }
+
+  .dark :hover,
+  .dark :focus-visible,
+  .dark :active {
+    scrollbar-color: rgba(255, 255, 255, 0.35) transparent;
+  }
+
+  /* Contain horizontal swipes in code/tables while vertical scrolling can chain. */
+  .overflow-x-auto {
+    overscroll-behavior-x: contain;
+  }
+
+  button,
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [role="button"][aria-disabled="true"] {
+    cursor: not-allowed;
+  }
+
+  /* Drop the browser's default (blue) focus outline. Safari also paints it on
+     elements focused from script: Headless UI focuses menu panels on open and
+     hands focus back to the trigger on close. Components that want a focus
+     indicator set their own outline or ring utilities, which override this. */
+  :focus-visible {
+    outline: none;
+  }
+}
+
+::view-transition-group(.navigation-highlight) {
+  animation-duration: 300ms;
+  animation-timing-function: ease-in-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  ::view-transition-group(.navigation-highlight),
+  ::view-transition-old(.navigation-highlight),
+  ::view-transition-new(.navigation-highlight) {
+    animation: none;
+  }
+}
+
+/* Catch resize drags above iframes. Toggling iframe pointer-events instead leaves
+   their scroll/hit-test regions stale; the overlay preserves them. */
 body.resizing::after {
   content: "";
   position: fixed;
@@ -15,33 +287,107 @@ body.resizing::after {
   cursor: ew-resize;
 }
 
-/* Keep the resize cursor visible across the whole page while dragging a panel handle,
-   even when the pointer drifts off the handle element. !important is required to win
-   over per-element cursor styles (buttons, links, iframes, etc.). */
+/* Override component cursors and selection only while dragging. */
 body.resizing,
 body.resizing * {
-  /* required to override per-element cursors during drag */
   cursor: ew-resize !important;
-  /* required to override per-element user-select during drag */
   user-select: none !important;
 }
 
-.noto-emoji {
+/* Native emoji remain visible while the optional monochrome font loads. */
+html.noto-emoji-ready:not(.emoji-native) .noto-emoji {
   font-family: "Noto Emoji", sans-serif;
   font-size: 0.9em;
   vertical-align: -0.05em;
-  visibility: hidden;
 }
 
-.noto-emoji-ready .noto-emoji {
-  visibility: visible;
+/* Color is the meaning of these emoji. Paint a compact swatch while keeping
+   the original text available to selection, copying and assistive technology. */
+.emoji-swatch {
+  display: inline-block;
+  width: 0.75em;
+  height: 0.75em;
+  vertical-align: -0.025em;
+  overflow: hidden;
+  text-indent: 100%;
+  white-space: nowrap;
+  background-color: var(--emoji-color);
+  border-radius: 0.1em;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 20%, transparent);
 }
 
-html.emoji-native .noto-emoji {
-  font-family: inherit;
-  font-size: inherit;
-  vertical-align: initial;
-  visibility: visible;
+.emoji-swatch-circle {
+  border-radius: 50%;
+}
+
+/* Two nested masks give pale and dark hearts the same subtle edge as swatches. */
+.emoji-swatch-heart {
+  position: relative;
+  border-radius: 0;
+  background-color: color-mix(in srgb, currentColor 20%, var(--emoji-color));
+  box-shadow: none;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 14 2 8C-1 5 1 1 4 1c2 0 3 1 4 2 1-1 2-2 4-2 3 0 5 4 2 7Z'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+}
+
+.emoji-swatch-heart::before {
+  content: "";
+  position: absolute;
+  inset: 1px;
+  background-color: var(--emoji-color);
+  mask: inherit;
+}
+
+.emoji-swatch-medium {
+  width: 0.65em;
+  height: 0.65em;
+}
+
+.emoji-swatch-medium-small {
+  width: 0.55em;
+  height: 0.55em;
+}
+
+.emoji-swatch-small {
+  width: 0.4em;
+  height: 0.4em;
+}
+
+.emoji-swatch-red {
+  --emoji-color: #ef4444;
+}
+.emoji-swatch-pink {
+  --emoji-color: #f472b6;
+}
+.emoji-swatch-orange {
+  --emoji-color: #f97316;
+}
+.emoji-swatch-yellow {
+  --emoji-color: #eab308;
+}
+.emoji-swatch-green {
+  --emoji-color: #22c55e;
+}
+.emoji-swatch-blue {
+  --emoji-color: #3b82f6;
+}
+.emoji-swatch-light-blue {
+  --emoji-color: #7dd3fc;
+}
+.emoji-swatch-purple {
+  --emoji-color: #a855f7;
+}
+.emoji-swatch-brown {
+  --emoji-color: #92400e;
+}
+.emoji-swatch-black {
+  --emoji-color: #171717;
+}
+.emoji-swatch-grey {
+  --emoji-color: #a3a3a3;
+}
+.emoji-swatch-white {
+  --emoji-color: #fafafa;
 }
 
 /* Unordered list with properly sized bullets */
@@ -60,111 +406,98 @@ html.emoji-native .noto-emoji {
   list-style: none;
 }
 
+.task-list > li:not(.task-list-item) {
+  margin-inline-start: 1.25em;
+  list-style-type: disc;
+}
+
+ol.task-list > li:not(.task-list-item) {
+  list-style-type: decimal;
+}
+
 .task-list-item {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
+  position: relative;
+  padding-inline-start: 1.65em;
+  list-style: none;
 }
 
+.inline-choice-input,
 .task-checkbox {
-  width: 1em;
-  height: 1em;
+  appearance: none;
+  width: 1.125rem;
+  height: 1.125rem;
+  margin: 0;
   flex-shrink: 0;
-  opacity: 0.3;
+  border: 1px solid #a3a3a3;
+  border-radius: 0.3125rem;
+  background-color: #fff;
+  background-position: center;
+  background-repeat: no-repeat;
+  background-size: 0.875rem;
+  vertical-align: -0.15em;
+  box-shadow: 0 1px 2px #00000008;
+  cursor: inherit;
 }
 
-.task-checkbox.checked {
-  opacity: 0.7;
+.inline-choice-input:checked,
+.task-checkbox:checked {
+  border-color: #262626;
+  background-color: #262626;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m3.5 8 3 3 6-6' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
 }
 
-@custom-variant dark (&:where(.dark, .dark *));
-
-:root {
-  --viewport-height: 100dvh;
-  color-scheme: light;
+.inline-choice-input[type="radio"] {
+  border-radius: 50%;
 }
 
-/* Match native UI (scrollbars, form controls, etc.) to the active theme. */
-.dark {
-  color-scheme: dark;
+.inline-choice-input[type="radio"]:checked {
+  background-image: radial-gradient(circle, white 0 3px, transparent 3.5px);
 }
 
-/* App-wide scrollbars: thin, and transparent until you interact (iOS-like).
-   Standard scrollbar-* properties only — no -webkit-scrollbar hacks (Chrome 121+,
-   Safari 18.2+, Firefox). Living in @layer base lets Tailwind's scrollbar-*
-   utilities (e.g. `scrollbar-none`) override these per element. */
-@layer base {
-  /* universal selector intentionally lower-specificity than the body.resizing rule above; they set different properties */
-  * {
-    scrollbar-width: thin;
-    scrollbar-color: transparent transparent;
-    -webkit-overflow-scrolling: touch;
-    overflow-anchor: none;
+.inline-choice-input:focus-visible {
+  outline: 2px solid #737373;
+  outline-offset: 3px;
+}
+
+.task-list-item > .task-checkbox,
+.task-list-item > p > .task-checkbox {
+  position: absolute;
+  inset-inline-start: 0;
+  top: 0.45em;
+}
+
+.dark .inline-choice-input,
+.dark .task-checkbox {
+  border-color: #737373;
+  background-color: #171717;
+}
+
+.dark .inline-choice-input:checked,
+.dark .task-checkbox:checked {
+  border-color: #e5e5e5;
+  background-color: #e5e5e5;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m3.5 8 3 3 6-6' fill='none' stroke='%23171717' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+}
+
+.dark .inline-choice-input[type="radio"]:checked {
+  background-image: radial-gradient(circle, #171717 0 3px, transparent 3.5px);
+}
+
+.inline-choice-input[aria-invalid="true"] {
+  border-color: #dc2626;
+}
+
+.dark .inline-choice-input[aria-invalid="true"] {
+  border-color: #f87171;
+}
+
+@media (forced-colors: active) {
+  .inline-choice-input,
+  .task-checkbox {
+    appearance: auto;
+    background-image: none !important;
+    box-shadow: none;
   }
-
-  *:hover,
-  *:focus-visible,
-  *:active {
-    scrollbar-color: rgba(0, 0, 0, 0.25) transparent;
-  }
-
-  .dark *:hover,
-  .dark *:focus-visible,
-  .dark *:active {
-    scrollbar-color: rgba(255, 255, 255, 0.35) transparent;
-  }
-}
-
-/* Prevent horizontal-only scroll containers from blocking vertical page scroll */
-.overflow-x-auto {
-  overscroll-behavior-x: contain;
-  overscroll-behavior-y: auto;
-  overflow-y: visible;
-}
-
-html,
-body {
-  height: 100%;
-  overflow: hidden;
-  -webkit-overflow-scrolling: touch;
-  overscroll-behavior: none;
-  position: fixed;
-  width: 100%;
-  -webkit-text-size-adjust: 100%;
-}
-
-html {
-  @apply bg-neutral-50 dark:bg-neutral-950;
-}
-
-body {
-  background-color: inherit;
-  min-height: var(--viewport-height);
-  @apply text-black bg-neutral-50 dark:text-white dark:bg-neutral-950;
-}
-
-#root {
-  height: var(--viewport-height);
-  overflow: hidden;
-}
-
-*:focus,
-*:focus-visible {
-  outline: none;
-}
-
-button:not(.cursor-ew-resize),
-[role="button"]:not(.cursor-ew-resize),
-button[data-headlessui-state]:not(.cursor-ew-resize),
-[data-headlessui-state=""]:not(.cursor-ew-resize) {
-  cursor: pointer;
-}
-
-button:disabled,
-[role="button"]:disabled,
-button[data-headlessui-state]:disabled,
-[data-headlessui-state]:disabled {
-  cursor: not-allowed;
 }
 
 .max-content-width {
@@ -176,7 +509,7 @@ button[data-headlessui-state]:disabled,
   overflow: hidden;
   white-space: nowrap;
   margin: 0;
-  animation: typing var(--animation-duration, 2.5s) steps(var(--text-length, 20), end) 0.5s 1 normal both;
+  animation: typing var(--animation-duration, 2.5s) steps(var(--text-length, 20), end) 0.5s both;
 }
 
 @media (max-width: 640px) {
@@ -186,8 +519,25 @@ button[data-headlessui-state]:disabled,
   }
 }
 
-.typewriter-text::after {
-  content: "";
+/* Keep CloudSync's arrows compact throughout the rotation; its third path is the cloud. */
+.backup-cloud-sync > path:not(:nth-child(3)) {
+  transform-origin: 12px 16px;
+  transform: rotate(0deg) scale(0.75);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .backup-cloud-sync > path:not(:nth-child(3)) {
+    animation: backup-cloud-sync 1.5s linear infinite;
+  }
+}
+
+@keyframes backup-cloud-sync {
+  from {
+    transform: rotate(0deg) scale(0.75);
+  }
+  to {
+    transform: rotate(-360deg) scale(0.75);
+  }
 }
 
 @keyframes typing {
@@ -197,6 +547,29 @@ button[data-headlessui-state]:disabled,
 
   to {
     width: 100%;
+  }
+}
+
+/* Sheet pages slide in from the side they come from (push) or return to (pop). */
+@keyframes sheet-push {
+  from {
+    opacity: 0;
+    transform: translateX(2rem);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes sheet-pop {
+  from {
+    opacity: 0;
+    transform: translateX(-2rem);
+  }
+  to {
+    opacity: 1;
+    transform: none;
   }
 }
 

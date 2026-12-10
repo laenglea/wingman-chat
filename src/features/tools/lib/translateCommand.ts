@@ -1,3 +1,4 @@
+import { translateFile } from "@/features/translate/lib/translator";
 import { getConfig } from "@/shared/config";
 import { inferContentTypeFromPath } from "@/shared/lib/fileTypes";
 import { getFileName } from "@/shared/lib/utils";
@@ -10,8 +11,16 @@ function requireTranslator() {
   return config;
 }
 
+function defaultProvider(config: ReturnType<typeof getConfig>): string {
+  return config.translator?.providers?.[0]?.id ?? "";
+}
+
 /** Translate plain text into `lang`; returns the translated text. */
-export async function runTranslateText(lang: string, text: string): Promise<string> {
+export async function runTranslateText(
+  lang: string,
+  text: string,
+  requestOptions: { signal?: AbortSignal } = {},
+): Promise<string> {
   const config = requireTranslator();
   if (!lang.trim()) {
     throw new Error("translate: no target language provided");
@@ -19,7 +28,7 @@ export async function runTranslateText(lang: string, text: string): Promise<stri
   if (!text.trim()) {
     throw new Error("translate: no text provided");
   }
-  const result = await config.client.translate(lang, text);
+  const result = await config.client.translate(defaultProvider(config), lang, text, requestOptions);
   // A text input should come back as text; decode defensively if the backend
   // returns a binary blob anyway.
   if (typeof result !== "string") {
@@ -29,7 +38,12 @@ export async function runTranslateText(lang: string, text: string): Promise<stri
 }
 
 /** Translate a whole file into `lang`; returns the translated file bytes. */
-export async function runTranslateFile(lang: string, bytes: Uint8Array, path: string): Promise<Uint8Array> {
+export async function runTranslateFile(
+  lang: string,
+  bytes: Uint8Array,
+  path: string,
+  requestOptions: { signal?: AbortSignal } = {},
+): Promise<Uint8Array> {
   const config = requireTranslator();
   if (!lang.trim()) {
     throw new Error("translate: no target language provided");
@@ -44,14 +58,18 @@ export async function runTranslateFile(lang: string, bytes: Uint8Array, path: st
   const type = inferContentTypeFromPath(name) ?? "application/octet-stream";
   const file = new File([bytes as BlobPart], name, { type });
 
-  const result = await config.client.translate(lang, file);
-  // Some formats (e.g. plain text) come back as text rather than a file blob.
-  if (typeof result === "string") {
-    return new TextEncoder().encode(result);
+  // Translators that only produce text (the gateway's 406) are retried in text
+  // mode, so the sandbox still gets a translation of the document's content.
+  const result = await translateFile(
+    config.client,
+    { maxFileSize: config.translator?.maxFileSize },
+    file,
+    defaultProvider(config),
+    lang,
+    requestOptions.signal,
+  );
+  if (result.kind === "text") {
+    return new TextEncoder().encode(result.text);
   }
-  const data = new Uint8Array(await result.arrayBuffer());
-  if (data.length === 0) {
-    throw new Error("translate: service returned an empty file");
-  }
-  return data;
+  return new Uint8Array(await result.blob.arrayBuffer());
 }

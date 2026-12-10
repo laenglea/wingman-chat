@@ -1,176 +1,108 @@
-import { type Attributes, context, metrics, type Span, SpanKind, SpanStatusCode, trace } from "@opentelemetry/api";
-import type { AgentContext } from "../types/telemetry";
+import { context, metrics, propagation, trace } from "@opentelemetry/api";
+import { otelMiddleware } from "@tanstack/ai/middlewares/otel";
+import type { AgentContext, AgentIdentity, ToolTelemetry } from "../types/telemetry";
 
-const PROVIDER_NAME = "wingman";
+const toolSpans = new WeakMap<object, Map<string, AgentContext>>();
 
-const tracer = trace.getTracer("wingman");
-const meter = metrics.getMeter("wingman");
-
-const operationDuration = meter.createHistogram("gen_ai.client.operation.duration", {
-  description: "GenAI operation duration",
-  unit: "s",
-});
-
-const tokenUsage = meter.createHistogram("gen_ai.client.token.usage", {
-  description: "GenAI token usage",
-  unit: "{token}",
-});
-
-async function traceSpan<T>(
-  setup: {
-    name: string;
-    kind: SpanKind;
-    attrs: Attributes;
-    metricAttrs: () => Attributes;
-    parentContext?: AgentContext;
-  },
-  body: (span: Span, ctx: AgentContext) => Promise<T>,
-): Promise<T> {
-  if (import.meta.env.DEV && !setup.parentContext && trace.getSpan(context.active())) {
-    console.warn(`[otel] ${setup.name}: no parentContext but an active span exists; nesting may be wrong`);
-  }
-  const parent = setup.parentContext ?? context.active();
-  return tracer.startActiveSpan(setup.name, { kind: setup.kind, attributes: setup.attrs }, parent, async (span) => {
-    const childContext = trace.setSpan(parent, span);
-    const start = performance.now();
-    let errorType: string | undefined;
-    try {
-      return await body(span, childContext);
-    } catch (error) {
-      errorType = error instanceof Error ? error.constructor.name : "Error";
-      span.setStatus({ code: SpanStatusCode.ERROR, message: String(error) });
-      span.setAttribute("error.type", errorType);
-      throw error;
-    } finally {
-      const durationS = (performance.now() - start) / 1000;
-      operationDuration.record(durationS, {
-        ...setup.metricAttrs(),
-        ...(errorType ? { "error.type": errorType } : {}),
-      });
-      span.end();
-    }
-  });
+/** Annotate one native tool call using its run context, never async global state. */
+export function annotateToolCall(ctx: object, callId: string, attributes: Record<string, string>) {
+  const parent = toolSpans.get(ctx)?.get(callId);
+  if (parent) trace.getSpan(parent)?.setAttributes(attributes);
 }
 
-export interface GenAIResponseInfo {
-  id?: string;
-  model?: string;
-  finishReasons?: string[];
-  inputTokens?: number;
-  cachedInputTokens?: number;
-  outputTokens?: number;
-  reasoningTokens?: number;
+/** Propagate the request's trace context across asynchronous work. */
+export function telemetryHeaders(parent: AgentContext, headers?: HeadersInit): Headers {
+  const result = new Headers(headers);
+  propagation.inject(parent, result, { set: (carrier, key, value) => carrier.set(key, String(value)) });
+  return result;
 }
 
-export async function traceGenAI<T>(
+/** Browser spans describe chat activity; gateway provider spans own accounting. */
+export function aiTelemetry(
   operation: string,
-  model: string,
-  fn: () => Promise<{ result: T; response?: GenAIResponseInfo }>,
   parentContext?: AgentContext,
-): Promise<T> {
-  const base: Attributes = {
-    "gen_ai.operation.name": "chat",
-    "gen_ai.provider.name": PROVIDER_NAME,
-    "gen_ai.request.model": model,
-  };
-  let responseModel: string | undefined;
-  const metricAttrs = (): Attributes => (responseModel ? { ...base, "gen_ai.response.model": responseModel } : base);
-
-  return traceSpan(
-    {
-      name: `${operation} ${model}`,
-      kind: SpanKind.CLIENT,
-      attrs: base,
-      metricAttrs,
-      parentContext,
+  options: {
+    conversationId?: string;
+    agent?: AgentIdentity;
+    tools?: readonly { name: string; telemetry?: ToolTelemetry }[];
+  } = {},
+) {
+  const tracer = trace.getTracer("wingman");
+  const base = parentContext ?? context.active();
+  const tools = new Map<string, AgentContext>();
+  const identities = new Map(options.tools?.map((tool) => [tool.name, tool.telemetry]));
+  const outcomes = new WeakMap<object, string>();
+  const agentAttributes = (agent?: AgentIdentity) =>
+    agent
+      ? {
+          "gen_ai.agent.id": agent.id,
+          "gen_ai.agent.name": agent.name,
+          "wingman.agent.kind": agent.kind,
+        }
+      : {};
+  let requestContext = base;
+  const middleware = otelMiddleware({
+    tracer: {
+      startSpan: (name, options, parent) => {
+        const parentCtx = parent ?? base;
+        const span = tracer.startSpan(name, options, parentCtx);
+        const spanContext = trace.setSpan(parentCtx, span);
+        const callId = options?.attributes?.["gen_ai.tool.call.id"];
+        if (typeof callId === "string") tools.set(callId, spanContext);
+        else requestContext = spanContext;
+        return span;
+      },
+      startActiveSpan: tracer.startActiveSpan.bind(tracer),
     },
-    async (span) => {
-      const { result, response } = await fn();
-      if (!response) return result;
-
-      responseModel = response.model;
-      if (response.id) span.setAttribute("gen_ai.response.id", response.id);
-      if (response.model) span.setAttribute("gen_ai.response.model", response.model);
-      if (response.finishReasons) span.setAttribute("gen_ai.response.finish_reasons", response.finishReasons);
-
-      const dims = metricAttrs();
-
-      if (response.inputTokens != null) {
-        span.setAttribute("gen_ai.usage.input_tokens", response.inputTokens);
-        tokenUsage.record(response.inputTokens, { ...dims, "gen_ai.token.type": "input" });
-      }
-      if (response.outputTokens != null) {
-        span.setAttribute("gen_ai.usage.output_tokens", response.outputTokens);
-        tokenUsage.record(response.outputTokens, { ...dims, "gen_ai.token.type": "output" });
-      }
-      if (response.cachedInputTokens != null) {
-        span.setAttribute("gen_ai.usage.cache_read.input_tokens", response.cachedInputTokens);
-      }
-      if (response.reasoningTokens != null) {
-        span.setAttribute("gen_ai.usage.reasoning.output_tokens", response.reasoningTokens);
-      }
-
-      return result;
+    meter: metrics.getMeter("wingman"),
+    captureContent: false,
+    attributeEnricher: (info) => {
+      if (info.kind === "tool") toolSpans.set(info.ctx, tools);
+      const identity = info.kind === "tool" ? identities.get(info.toolName) : undefined;
+      return {
+        "wingman.operation.name": operation,
+        ...(options.conversationId ? { "gen_ai.conversation.id": options.conversationId } : {}),
+        ...agentAttributes(options.agent),
+        ...(info.kind === "chat" && options.agent?.kind === "configured"
+          ? { "gen_ai.operation.name": "invoke_agent" }
+          : {}),
+        ...(info.kind === "tool" ? { "gen_ai.operation.name": "execute_tool" } : {}),
+        ...(identity?.serverId ? { "wingman.mcp.server.id": identity.serverId } : {}),
+        ...(identity?.serverName ? { "wingman.mcp.server.name": identity.serverName } : {}),
+        ...(identity?.pluginId ? { "wingman.plugin.id": identity.pluginId } : {}),
+        ...(identity?.agent
+          ? {
+              "gen_ai.transfer.target.name": identity.agent.name,
+              "gen_ai.transfer.mode": "return_to_caller",
+              "wingman.transfer.target.id": identity.agent.id,
+              "wingman.transfer.target.kind": identity.agent.kind,
+            }
+          : {}),
+      };
     },
-  );
-}
-
-export async function traceInvokeAgent<T>(
-  agentName: string | undefined,
-  fn: (ctx: AgentContext) => Promise<T>,
-  parentContext?: AgentContext,
-): Promise<T> {
-  const attrs: Attributes = {
-    "gen_ai.operation.name": "invoke_agent",
-    "gen_ai.provider.name": PROVIDER_NAME,
-    ...(agentName ? { "gen_ai.agent.name": agentName } : {}),
-  };
-
-  return traceSpan(
-    {
-      name: agentName ? `invoke_agent ${agentName}` : "invoke_agent",
-      kind: SpanKind.INTERNAL,
-      attrs,
-      metricAttrs: () => attrs,
-      parentContext,
+    onSpanEnd: (info, span) => {
+      if (info.kind === "tool") tools.delete(info.toolCallId);
+      if (info.kind === "chat" && options.agent?.kind === "configured")
+        span.setAttribute("wingman.agent.outcome", outcomes.get(info.ctx) ?? "unknown");
     },
-    (_span, ctx) => fn(ctx),
-  );
-}
-
-export interface ExecuteToolOptions {
-  toolCallId?: string;
-  toolDescription?: string;
-  toolType?: string;
-  parentContext?: AgentContext;
-}
-
-export async function traceExecuteTool<T>(
-  toolName: string,
-  opts: ExecuteToolOptions,
-  fn: (ctx: AgentContext) => Promise<T>,
-): Promise<T> {
-  // Keep metrics bounded: tool.call.id and description stay span-only.
-  const metricAttrs: Attributes = {
-    "gen_ai.operation.name": "execute_tool",
-    "gen_ai.provider.name": PROVIDER_NAME,
-    "gen_ai.tool.name": toolName,
-  };
-  const attrs: Attributes = {
-    ...metricAttrs,
-    "gen_ai.tool.type": opts.toolType ?? "function",
-    ...(opts.toolCallId ? { "gen_ai.tool.call.id": opts.toolCallId } : {}),
-    ...(opts.toolDescription ? { "gen_ai.tool.description": opts.toolDescription } : {}),
-  };
-
-  return traceSpan(
-    {
-      name: `execute_tool ${toolName}`,
-      kind: SpanKind.INTERNAL,
-      attrs,
-      metricAttrs: () => metricAttrs,
-      parentContext: opts.parentContext,
+  });
+  const { onFinish, onError, onAbort } = middleware;
+  return Object.assign(middleware, {
+    onFinish: (...args: Parameters<NonNullable<typeof onFinish>>) => {
+      outcomes.set(args[0], "success");
+      return onFinish?.(...args);
     },
-    (_span, ctx) => fn(ctx),
-  );
+    onError: (...args: Parameters<NonNullable<typeof onError>>) => {
+      outcomes.set(args[0], "error");
+      return onError?.(...args);
+    },
+    onAbort: (...args: Parameters<NonNullable<typeof onAbort>>) => {
+      outcomes.set(args[0], "aborted");
+      return onAbort?.(...args);
+    },
+    requestContext: () => requestContext,
+    // Native subagents can start before their streamed parent-call ID arrives.
+    // Keep those children under this run's model span, rather than a new trace.
+    toolContext: (callId: string) => tools.get(callId) ?? requestContext,
+  });
 }

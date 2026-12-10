@@ -1,5 +1,4 @@
 import mime from "mime";
-import type { AudioContent, FileContent, ImageContent, TextContent } from "@/shared/types/chat";
 
 // Parse a data URL to extract mimeType and base64 data
 export function parseDataUrl(dataUrl: string): { mimeType: string; data: string } | null {
@@ -15,27 +14,6 @@ export function parseDataUrl(dataUrl: string): { mimeType: string; data: string 
  * Strips binary data (images, audio, files) and replaces with text descriptions
  * to avoid sending large base64 data URLs to the model which it cannot process.
  */
-export function serializeToolResultForApi(result: (TextContent | ImageContent | AudioContent | FileContent)[]): string {
-  return result
-    .map((item) => {
-      if (item.type === "text") {
-        return item.text;
-      }
-      if (item.type === "image") {
-        return `[Image${item.name ? `: ${item.name}` : ""} - displayed to user]`;
-      }
-      if (item.type === "audio") {
-        return `[Audio${item.name ? `: ${item.name}` : ""} - displayed to user]`;
-      }
-      if (item.type === "file") {
-        return `[File: ${item.name} - displayed to user]`;
-      }
-      return "";
-    })
-    .filter(Boolean)
-    .join("\n");
-}
-
 export function lookupContentType(ext: string): string | undefined {
   const normalizedExt = ext.startsWith(".") ? ext : `.${ext}`;
   return mime.getType(normalizedExt) ?? undefined;
@@ -56,6 +34,28 @@ export function readAsDataURL(blob: Blob): Promise<string> {
 
     reader.readAsDataURL(blob);
   });
+}
+
+export function encodeBase64(bytes: Uint8Array): string {
+  // Native support avoids materializing a second copy as a binary string.
+  const native = (bytes as Uint8Array & { toBase64?: () => string }).toBase64;
+  if (typeof native === "function") return native.call(bytes);
+
+  // Keep the argument count below browser limits for large payloads.
+  const chunkSize = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(parts.join(""));
+}
+
+/** Web Crypto and Blob accept ArrayBuffer-backed views but not SharedArrayBuffer views. */
+export function arrayBufferBytes(bytes: Uint8Array): Uint8Array<ArrayBuffer> {
+  if (bytes.buffer instanceof ArrayBuffer) {
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+  return new Uint8Array(bytes);
 }
 
 export function decodeBase64(base64: string): Uint8Array<ArrayBuffer> {
@@ -174,10 +174,18 @@ export function downloadFromUrl(url: string, filename: string = ""): void {
   document.body.removeChild(link);
 }
 
-export function downloadBlob(blob: Blob, filename: string): void {
+/** Everyday downloads follow the user's browser download settings. */
+export async function downloadBlob(blob: Blob, filename: string): Promise<void> {
   const url = URL.createObjectURL(blob);
   downloadFromUrl(url, filename);
-  URL.revokeObjectURL(url);
+  // Revoking synchronously can truncate large downloads (corrupt ZIPs) because
+  // the browser may still be reading the blob when click() returns.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+export async function downloadMarkdownAsDocx(markdown: string, filename: string): Promise<void> {
+  const { markdownToDocx } = await import("@/shared/lib/markdownToDocx");
+  await downloadBlob(await markdownToDocx(markdown), filename);
 }
 
 // Internal to downloadFromUrl — derives a filename for data URLs. Not exported.
@@ -199,42 +207,4 @@ function filenameFromUrl(src: string): string {
   }
   // For non-data URLs, don't attempt to infer; let the browser decide
   return "";
-}
-
-export function simplifyMarkdown(content: string): string {
-  // Remove markdown images: ![alt](url) or ![alt][ref]
-  content = content.replace(/!\[[^\]]*\]\([^)]+\)/g, "");
-  content = content.replace(/!\[[^\]]*\]\[[^\]]*\]/g, "");
-
-  // Remove HTML img tags
-  content = content.replace(/<img[^>]*>/gi, "");
-
-  // Remove data URLs (base64 embedded content)
-  content = content.replace(/data:[a-zA-Z0-9]+\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+/g, "[data-url]");
-
-  // Remove other embedded data URLs (non-base64)
-  content = content.replace(/data:[a-zA-Z0-9]+\/[a-zA-Z0-9.+-]+,[^\s)"']+/g, "[data-url]");
-
-  // Remove SVG content (often very long)
-  content = content.replace(/<svg[\s\S]*?<\/svg>/gi, "[svg]");
-
-  // Remove style blocks
-  content = content.replace(/<style[\s\S]*?<\/style>/gi, "");
-
-  // Remove script blocks
-  content = content.replace(/<script[\s\S]*?<\/script>/gi, "");
-
-  // Remove HTML comments
-  content = content.replace(/<!--[\s\S]*?-->/g, "");
-
-  // Remove long hex color codes or hashes (more than 32 chars)
-  content = content.replace(/[a-f0-9]{32,}/gi, "[hash]");
-
-  // Collapse multiple consecutive blank lines into one
-  content = content.replace(/\n{3,}/g, "\n\n");
-
-  // Trim whitespace
-  content = content.trim();
-
-  return content;
 }

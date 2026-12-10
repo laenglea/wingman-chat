@@ -1,22 +1,40 @@
-import type { RpcReply, WorkerToMainMessage } from "./interpreterProtocol";
+import type { RpcReply, ScriptToolRequest, WorkerToMainMessage } from "./interpreterProtocol";
+import { requestPortReply } from "@/shared/lib/messagePortRpc";
 
-/**
- * RPC from an interpreter worker to the main thread. Each call ships its own
- * reply port, so responses need no correlation or routing. Shared by both the
- * Pyodide and JavaScript workers — `post` is the worker's `postMessage`.
- */
+/** Error text with the message first; WebKit and Firefox stacks do not repeat it. */
+export function describeError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error);
+  const message = error.message || error.name;
+  const stack = error.stack ?? "";
+  return stack.includes(message) ? stack : `${message}\n${stack}`.trim();
+}
+
+/** Each call transfers its own reply port to the main thread. */
+async function rpc<T>(send: (port: MessagePort) => void, signal?: AbortSignal): Promise<T> {
+  const reply = await requestPortReply<RpcReply>(send, { signal });
+  if (!reply?.ok) throw new Error(reply?.error || "The main thread could not answer this call.");
+  return reply.value as T;
+}
+
 export function callMainThread<T>(
   post: (message: WorkerToMainMessage, transfer: Transferable[]) => void,
   build: (port: MessagePort) => WorkerToMainMessage,
+  signal?: AbortSignal,
 ): Promise<T> {
-  const { port1, port2 } = new MessageChannel();
-  return new Promise<T>((resolve, reject) => {
-    port1.onmessage = (event: MessageEvent<RpcReply>) => {
-      port1.close();
-      const reply = event.data;
-      if (reply.ok) resolve(reply.value as T);
-      else reject(new Error(reply.error));
-    };
-    post(build(port2), [port2]);
-  });
+  return rpc<T>((port) => post(build(port), [port]), signal);
+}
+
+export function scriptToolClient(execution: MessagePort, signal?: AbortSignal) {
+  return {
+    list: () =>
+      rpc<unknown[]>(
+        (port) => execution.postMessage({ type: "tools-list", port } satisfies ScriptToolRequest, [port]),
+        signal,
+      ),
+    call: (name: string, args: unknown = {}) =>
+      rpc<unknown>(
+        (port) => execution.postMessage({ type: "tools-call", name, args, port } satisfies ScriptToolRequest, [port]),
+        signal,
+      ),
+  };
 }

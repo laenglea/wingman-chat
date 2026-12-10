@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
-import { getConfig } from "@/shared/config";
-import { withRendererFallback } from "@/shared/lib/models";
+import { useMemo } from "react";
+import { useModelCatalog } from "@/shared/hooks/useModelCatalog";
+import { isSongModel } from "@/shared/lib/models";
 import type { Model } from "@/shared/types/chat";
 
 /**
@@ -10,44 +10,16 @@ import type { Model } from "@/shared/types/chat";
  * analogue of useModels' reasoning-effort handling and drives the Canvas pickers.
  */
 export function useRendererModels(): Model[] {
-  const config = getConfig();
-  const [models, setModels] = useState<Model[]>([]);
+  return useModelCatalog("renderer");
+}
 
-  useEffect(() => {
-    let cancelled = false;
-
-    const load = async () => {
-      try {
-        const apiModels = await config.client.listModels("renderer");
-        const configById = new Map(config.models.map((m) => [m.id, m]));
-
-        const resolved = apiModels.map((model) => {
-          const override = configById.get(model.id);
-          const merged: Model = override
-            ? {
-                ...model,
-                name: override.name || model.name,
-                description: override.description ?? model.description,
-                supportedQualities: override.supportedQualities ?? model.supportedQualities,
-                supportedAspectRatios: override.supportedAspectRatios ?? model.supportedAspectRatios,
-                supportedResolutions: override.supportedResolutions ?? model.supportedResolutions,
-                supportedBackgrounds: override.supportedBackgrounds ?? model.supportedBackgrounds,
-              }
-            : model;
-          return withRendererFallback(merged);
-        });
-
-        if (!cancelled) setModels(resolved);
-      } catch (error) {
-        console.error("Failed to load renderer models:", error);
-      }
-    };
-
-    void load();
-    return () => {
-      cancelled = true;
-    };
-  }, [config.client, config.models]);
-
-  return models;
+/**
+ * Everything Canvas can create with: the renderers for images and video, then
+ * the music models. Those are synthesizers to the backend, which serves songs
+ * on its speech endpoint, so they come from the same catalog under another type.
+ */
+export function useCanvasModels(): Model[] {
+  const renderers = useRendererModels();
+  const synthesizers = useModelCatalog("synthesizer");
+  return useMemo(() => [...renderers, ...synthesizers.filter(isSongModel)], [renderers, synthesizers]);
 }

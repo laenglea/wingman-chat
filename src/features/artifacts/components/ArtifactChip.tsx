@@ -1,6 +1,8 @@
 import { Download, File, PanelRightOpen } from "lucide-react";
 import { memo, useEffect, useState } from "react";
 import { cn } from "@/shared/lib/cn";
+import { notify } from "@/shared/lib/notify";
+import { fileExtension } from "@/shared/lib/utils";
 import { useArtifacts } from "../hooks/useArtifacts";
 
 /**
@@ -8,13 +10,7 @@ import { useArtifacts } from "../hooks/useArtifacts";
  * opens it in the artifacts panel. Greys out (non-clickable) when the file no
  * longer exists.
  */
-export const ArtifactChip = memo(function ArtifactChip({
-  path,
-  className,
-}: {
-  path: string;
-  className?: string;
-}) {
+export const ArtifactChip = memo(function ArtifactChip({ path, className }: { path: string; className?: string }) {
   const { fs, openFile, setShowArtifactsDrawer } = useArtifacts();
 
   // Optimistically assume the file exists to avoid a greyed-out flash; flip to
@@ -44,7 +40,7 @@ export const ArtifactChip = memo(function ArtifactChip({
   }, [fs, path]);
 
   const name = path.split("/").pop() || path;
-  const ext = (name.includes(".") ? name.split(".").pop() : "")?.toUpperCase() ?? "";
+  const ext = fileExtension(name).toUpperCase();
 
   const handleOpen = () => {
     openFile(path);
@@ -54,7 +50,10 @@ export const ArtifactChip = memo(function ArtifactChip({
   const handleDownload = (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!fs) return;
-    fs.downloadFile(path).catch(() => {});
+    fs.downloadFile(path).catch((error) => {
+      console.error("Failed to download file:", error);
+      notify.error("Couldn't save the file", "Check the destination folder and try again.");
+    });
   };
 
   return (

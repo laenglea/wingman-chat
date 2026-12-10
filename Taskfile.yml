@@ -9,13 +9,21 @@ tasks:
   serve:
     env:
       PORT: "8080"
-      PREFIX: "/"
+      PREFIX: "/api"
     cmds:
-      - go run .
+      # Keep explicit platform settings; default to the local gateway for development.
+      - WINGMAN_URL="${WINGMAN_URL:-${OPENAI_BASE_URL:-http://localhost:4242}}" go run .
+
+  ui:
+    cmds:
+      # task serve is the dev backend — inline so it beats a WINGMAN_URL exported
+      # in the shell (Taskfile `env:` does not override OS environment variables),
+      # which would bypass the local server (and its store routes) entirely.
+      - WINGMAN_URL=http://localhost:8080 WINGMAN_API_PREFIX=/api npm run dev
 
   run:
     cmds:
-      - docker run -it --rm -p 8000:8000 -e WINGMAN_URL=http://host.docker.internal:8080 $(docker build -q .)
+      - docker run -it --rm -p 8000:8000 -e WINGMAN_URL=http://host.docker.internal:4242 $(docker build -q .)
 
   publish:
     cmds:

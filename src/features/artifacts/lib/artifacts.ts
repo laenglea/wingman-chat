@@ -1,4 +1,5 @@
 import { getConfig } from "@/shared/config";
+import { isDataFilePath } from "@/shared/lib/dataFiles";
 import { readFileAsText } from "@/shared/lib/convert";
 import { inferContentTypeFromPath, isTextContentType } from "@/shared/lib/fileTypes";
 import { AUDIO_EXTENSIONS, IMAGE_EXTENSIONS, VIDEO_EXTENSIONS } from "@/shared/lib/mediaTypes";
@@ -11,7 +12,7 @@ export type ArtifactKind =
   | "svg"
   | "mermaid"
   | "html"
-  | "csv"
+  | "data"
   | "markdown"
   | "image"
   | "audio"
@@ -26,8 +27,8 @@ export type ArtifactKind =
 // Result type for processed files
 export interface ProcessedFile {
   path: string;
-  content: string;
-  contentType: string;
+  content: string | (() => Promise<string>);
+  contentType?: string;
 }
 
 // Binary uploads preserved verbatim as data URLs. Office docs render via
@@ -46,7 +47,7 @@ const BINARY_PRESERVED_MIME_BY_EXT: Record<string, string> = {
 
 // Process an uploaded file, preserving office docs / PDFs / email files as
 // binary so previewers and Python tools can use the originals.
-export async function processUploadedFile(file: File): Promise<ProcessedFile[]> {
+export function processUploadedFile(file: File): ProcessedFile {
   const maxFileSize = getConfig().artifacts?.maxFileSize;
   if (maxFileSize != null && file.size > maxFileSize) {
     throw new Error(`${file.name} is ${formatBytes(file.size)}, over the ${formatBytes(maxFileSize)} limit`);
@@ -56,16 +57,14 @@ export async function processUploadedFile(file: File): Promise<ProcessedFile[]> 
 
   if (BINARY_PRESERVED_MIME_BY_EXT[ext]) {
     const contentType = file.type || BINARY_PRESERVED_MIME_BY_EXT[ext];
-    const content = await readAsDataURL(file);
-    return [{ path: `/${file.name}`, content, contentType }];
+    return { path: `/${file.name}`, content: () => readAsDataURL(file), contentType };
   }
 
   // Everything else is stored verbatim — text/code as text, other binaries as
   // data URLs. No conversion: the artifact holds the original file.
   const contentType = file.type || inferContentTypeFromPath(file.name) || "text/plain";
-  const content = isTextContentType(contentType) ? await readFileAsText(file) : await readAsDataURL(file);
-
-  return [{ path: `/${file.name}`, content, contentType }];
+  const content = isTextContentType(contentType) ? () => readFileAsText(file) : () => readAsDataURL(file);
+  return { path: `/${file.name}`, content, contentType };
 }
 
 // `artifactLanguage` now lives in shared (so non-feature code can use it too);
@@ -74,7 +73,7 @@ export { artifactLanguage } from "@/shared/lib/fileTypes";
 
 // Helper function to determine the kind of artifact based on file extension and content type.
 export function artifactKind(path: string, contentType?: string): ArtifactKind {
-  const ext = path.split(".").pop()?.toLowerCase() || "";
+  const ext = fileExtension(path);
   const basename = path.split("/").pop()?.toLowerCase() || "";
   const normalizedContentType = contentType?.toLowerCase();
 
@@ -87,7 +86,7 @@ export function artifactKind(path: string, contentType?: string): ArtifactKind {
   }
 
   if (normalizedContentType === "text/csv" || normalizedContentType === "text/tab-separated-values") {
-    return "csv";
+    return "data";
   }
 
   if (normalizedContentType === "text/markdown") {
@@ -119,9 +118,9 @@ export function artifactKind(path: string, contentType?: string): ArtifactKind {
     return "mermaid";
   }
 
-  // CSV files
-  if (ext === "csv" || ext === "tsv") {
-    return "csv";
+  // Tabular files and databases, viewed through DuckDB
+  if (isDataFilePath(path)) {
+    return "data";
   }
 
   // Markdown files

@@ -1,6 +1,10 @@
 import { contentToBlob } from "./fileContent";
+import { forgetBackup } from "./rememberedBackup";
+import { invalidateBackupSessions, WORKSPACE_OWNER_KEY } from "./backupLifecycle";
 import { inferContentTypeFromPath } from "./fileTypes";
+import { stopPersistence, withPersistenceLock } from "./persistence";
 import { decodeDataURL, readAsDataURL } from "./utils";
+import { isRebuildableCollection, salvageIndexEntries, scanFolderIndex } from "./opfs-index";
 
 /**
  * OPFS Core — File/folder CRUD, index management, storage usage, and shared utilities.
@@ -15,7 +19,7 @@ import { decodeDataURL, readAsDataURL } from "./utils";
  *   /skills/index.json        # Skills index for fast listing
  *
  *   /chats/{id}/
- *   ├── chat.json             # Metadata + messages (with blob refs)
+ *   ├── chat.json             # Metadata + native transcript (media as blob refs); pre-v2 records migrate on load
  *   ├── blobs/{uuid}.bin      # Co-located message blobs (images, audio)
  *   └── artifacts/{path}      # Artifact files stored as real files
  *   /chats/index.json         # Chats index for fast listing
@@ -29,41 +33,62 @@ import { decodeDataURL, readAsDataURL } from "./utils";
  *       └── embeddings.bin    # Embedding vectors as Float32Array
  *   /repositories/index.json  # Repositories index for fast listing
  *
- *   /notebooks/{id}/
- *   ├── notebook.json         # Metadata (id, title, dates)
- *   ├── messages.json         # Chat messages
- *   ├── sources/
- *   │   ├── index.json        # Source listing
- *   │   └── {sourceId}/
- *   │       ├── metadata.json # Source metadata
- *   │       └── content.txt   # Extracted text content
- *   └── outputs/
- *       ├── index.json        # Output listing
- *       └── {outputId}/
- *           ├── metadata.json # Output metadata
- *           ├── content.txt   # Text content
- *           ├── audio.wav     # Audio (podcast)
- *           ├── image.png     # Image (infographic)
- *           ├── quiz.json     # Questions (quiz)
- *           ├── mindmap.json  # Tree (mindmap)
- *           └── slides/       # Slide images (slides)
- *               ├── 000.png
- *               └── ...
- *   /notebooks/index.json     # Notebooks index for fast listing
- *
  *   /images/{id}/
  *   ├── metadata.json         # Metadata
  *   └── image.bin             # Image binary
  *   /images/index.json        # Images index for fast listing
  *
+ *   /projects/{id}/
+ *   ├── project.json          # Name, description, instructions and the shared file listing
+ *   └── files/{fileId}        # Shared file bytes, named by id
+ *   /projects/index.json      # Projects index for fast listing
+ *
+ *   /drafts/{key}/            # Unsent composer state; key is chat-{chatId} or new-{projectId|chat}
+ *   ├── draft.json            # Text, skills, attachments and pending file listing
+ *   └── files/{id}            # Pending attachment bytes
+ *
  *   /profile.json             # User profile settings
  */
+
+// ============================================================================
+// Mutation notifications
+// ============================================================================
+
+type OpfsMutationKind = "write" | "delete" | "delete-dir";
+export type OpfsMutationListener = (path: string, kind: OpfsMutationKind) => void;
+
+const mutationListeners = new Set<OpfsMutationListener>();
+
+/** Watch every OPFS mutation that goes through this module. Paths are
+ *  normalized (no leading/duplicate slashes); "delete-dir" paths name a
+ *  directory whose entire subtree was removed. */
+export function onOpfsMutation(fn: OpfsMutationListener): () => void {
+  mutationListeners.add(fn);
+  return () => mutationListeners.delete(fn);
+}
+
+function normalizeOpfsPath(path: string): string {
+  return path.split("/").filter(Boolean).join("/");
+}
+
+function notifyMutation(path: string, kind: OpfsMutationKind): void {
+  const normalized = normalizeOpfsPath(path);
+  for (const fn of mutationListeners) fn(normalized, kind);
+}
 
 // ============================================================================
 // Core OPFS Operations
 // ============================================================================
 
 let rootHandle: FileSystemDirectoryHandle | null = null;
+let storageReset = false;
+const activeWrites = new Set<Promise<unknown>>();
+
+// File mutations share the tree lock; recursive deletion takes it exclusively.
+function withTreeMutation<T>(operation: () => Promise<T>): Promise<T> {
+  if (globalThis.navigator?.locks) return navigator.locks.request("wingman:opfs-tree", { mode: "shared" }, operation);
+  return withPersistenceLock("opfs-tree", operation);
+}
 
 /**
  * Get the OPFS root directory handle.
@@ -101,8 +126,13 @@ export async function getDirectory(
  * Write JSON data to a file.
  */
 export async function writeJson<T>(path: string, data: T): Promise<void> {
+  await writeBlob(path, jsonBlob(path, data));
+}
+
+function jsonBlob(path: string, data: unknown): Blob {
   const json = JSON.stringify(data);
-  await writeText(path, json, "application/json");
+  if (json === undefined) throw new TypeError(`Cannot write undefined JSON to ${path}`);
+  return contentToBlob(json, "application/json");
 }
 
 /**
@@ -120,17 +150,108 @@ export async function writeText(
  * Write binary data to a file.
  * Uses FileSystemWritableFileStream for Safari compatibility.
  */
-export async function writeBlob(path: string, blob: Blob): Promise<void> {
-  const { dir, name } = parsePath(path);
-  const directory = await getDirectory(dir, { create: true });
-  const fileHandle = await directory.getFileHandle(name, { create: true });
+export function writeBlob(path: string, blob: Blob): Promise<void> {
+  return writeFileBlob(path, blob, false);
+}
 
-  const writable = await fileHandle.createWritable();
+async function writeFileBlob(path: string, blob: Blob, append: boolean): Promise<void> {
+  if (storageReset) throw new Error("Storage was reset. Reload before saving changes.");
+  const { dir, name } = parsePath(path);
+  const result = withTreeMutation(() =>
+    withPersistenceLock(`file:${dir}/${name}`, () => writeAndNotify(dir, name, blob, append)),
+  );
+  activeWrites.add(result);
   try {
-    await writable.write(blob);
+    await result;
   } finally {
-    await writable.close();
+    activeWrites.delete(result);
   }
+}
+
+async function writeAndNotify(dir: string, name: string, blob: Blob, append: boolean): Promise<void> {
+  await writeFileBlobUnlocked(dir, name, blob, append);
+  notifyMutation(`${dir}/${name}`, "write");
+}
+
+async function writeFileBlobUnlocked(
+  dir: string,
+  name: string,
+  blob: Blob,
+  append: boolean,
+): Promise<FileSystemFileHandle> {
+  if (storageReset) throw new Error("Storage was reset. Reload before saving changes.");
+  const directory = await getDirectory(dir, { create: true });
+  let fileHandle: FileSystemFileHandle;
+  let created = false;
+  try {
+    fileHandle = await directory.getFileHandle(name);
+  } catch (error) {
+    if (!(error instanceof DOMException) || error.name !== "NotFoundError") throw error;
+    fileHandle = await directory.getFileHandle(name, { create: true });
+    created = true;
+  }
+  let writable: FileSystemWritableFileStream | undefined;
+  try {
+    writable = await fileHandle.createWritable(append ? { keepExistingData: true } : undefined);
+    if (append) await writable.seek((await fileHandle.getFile()).size);
+    await writable.write(blob);
+    await writable.close();
+  } catch (error) {
+    // Closing after a failed write can commit truncated data over the last
+    // good file. Abort the staging stream and preserve the original error.
+    await writable?.abort().catch(() => {});
+    // create:true makes an empty file before the write starts. Leaving it
+    // behind poisons JSON loads and can masquerade as a stored hash blob.
+    if (created) await directory.removeEntry(name).catch(() => {});
+    throw error;
+  }
+  return fileHandle;
+}
+
+/** Apply a remote file and return the committed timestamp under the same file lock. */
+export async function replaceFileIfUnchanged(
+  path: string,
+  expectedMtime: number | undefined,
+  options: { blob?: Blob; notify?: (emit: () => void) => void; unchanged?: () => boolean | Promise<boolean> },
+): Promise<{ mtime?: number } | undefined> {
+  if (storageReset) throw new Error("Storage was reset. Reload before saving changes.");
+  const { dir, name } = parsePath(path);
+  const result = withTreeMutation(() =>
+    withPersistenceLock(`file:${dir}/${name}`, async () => {
+      if (storageReset) throw new Error("Storage was reset. Reload before saving changes.");
+      const current = await readFileMetadata(path);
+      if (current?.lastModified !== expectedMtime || (options.unchanged && !(await options.unchanged())))
+        return undefined;
+      if (options.blob) {
+        const handle = await writeFileBlobUnlocked(dir, name, options.blob, false);
+        (options.notify ?? ((emit) => emit()))(() => notifyMutation(path, "write"));
+        return { mtime: (await handle.getFile()).lastModified };
+      } else if (current) {
+        const directory = await getDirectory(dir);
+        await directory.removeEntry(name);
+        (options.notify ?? ((emit) => emit()))(() => notifyMutation(path, "delete"));
+      }
+      return {};
+    }),
+  );
+  activeWrites.add(result);
+  try {
+    return await result;
+  } finally {
+    activeWrites.delete(result);
+  }
+}
+
+/**
+ * Append binary data to a file (creates the file if missing).
+ *
+ * Uses `createWritable({ keepExistingData: true })` and seeks to the
+ * file's current size — supported by every modern browser. This keeps
+ * append-only logs (e.g. JSONL chat logs) from being rewritten in full
+ * on every save.
+ */
+export function appendBlob(path: string, blob: Blob): Promise<void> {
+  return writeFileBlob(path, blob, true);
 }
 
 /**
@@ -139,14 +260,14 @@ export async function writeBlob(path: string, blob: Blob): Promise<void> {
  */
 export async function readJson<T>(path: string): Promise<T | undefined> {
   const text = await readText(path);
-  if (text === undefined) {
+  // A write creates the file empty before its bytes commit.
+  if (text === undefined || text === "") {
     return undefined;
   }
   try {
     return JSON.parse(text) as T;
   } catch (error) {
-    console.error(`Error parsing JSON from ${path}:`, error);
-    return undefined;
+    throw new Error(`Invalid JSON in ${path}`, { cause: error });
   }
 }
 
@@ -154,19 +275,42 @@ export async function readJson<T>(path: string): Promise<T | undefined> {
  * Read text content from a file.
  * Returns undefined if file doesn't exist.
  */
-export async function readText(path: string): Promise<string | undefined> {
-  const blob = await readBlob(path);
-  if (!blob) {
-    return undefined;
+export function readText(path: string): Promise<string | undefined> {
+  return retryStaleRead(async () => {
+    const blob = await readBlob(path);
+    if (!blob) {
+      return undefined;
+    }
+    return blob.text();
+  });
+}
+
+export function readBytes(path: string): Promise<Uint8Array | undefined> {
+  return retryStaleRead(async () => {
+    const blob = await readBlob(path);
+    return blob && new Uint8Array(await blob.arrayBuffer());
+  });
+}
+
+/** Re-run a read whose OPFS File snapshot was invalidated by a concurrent write. */
+export async function retryStaleRead<T>(read: () => Promise<T>, attempts = 3): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await read();
+    } catch (error) {
+      // Chromium reports NotFoundError when the snapshot's file is replaced mid-read.
+      const stale =
+        error instanceof DOMException && (error.name === "NotReadableError" || error.name === "NotFoundError");
+      if (attempt >= attempts || !stale) throw error;
+    }
   }
-  return blob.text();
 }
 
 /**
  * Read binary data from a file.
  * Returns undefined if file doesn't exist.
  */
-export async function readBlob(path: string): Promise<Blob | undefined> {
+export async function readBlob(path: string): Promise<File | undefined> {
   try {
     const { dir, name } = parsePath(path);
     const directory = await getDirectory(dir);
@@ -213,16 +357,17 @@ export async function readFileMetadata(
  * Silently succeeds if file doesn't exist.
  */
 export async function deleteFile(path: string): Promise<void> {
+  const { dir, name } = parsePath(path);
+  await withTreeMutation(() => withPersistenceLock(`file:${dir}/${name}`, () => deleteFileUnlocked(dir, name)));
+}
+
+async function deleteFileUnlocked(dir: string, name: string): Promise<void> {
   try {
-    const { dir, name } = parsePath(path);
     const directory = await getDirectory(dir);
     await directory.removeEntry(name);
+    notifyMutation(`${dir}/${name}`, "delete");
   } catch (error) {
-    // NotFoundError is fine - file already doesn't exist
-    if (error instanceof DOMException && error.name === "NotFoundError") {
-      return;
-    }
-    throw error;
+    if (!(error instanceof DOMException && error.name === "NotFoundError")) throw error;
   }
 }
 
@@ -295,35 +440,68 @@ export async function listDirectories(dirPath: string): Promise<string[]> {
  * Delete a directory and all its contents recursively.
  */
 export async function deleteDirectory(path: string): Promise<void> {
-  try {
+  await deleteDirectoryIf(path, () => true);
+}
+
+type DirectoryDeletionFiles = { writeJson: typeof writeJson; deleteFile: typeof deleteFile };
+
+/** Check a deletion precondition under the tree lock. Use the supplied writes to journal the deletion. */
+export async function deleteDirectoryIf(
+  path: string,
+  canDelete: (files: DirectoryDeletionFiles) => boolean | Promise<boolean>,
+): Promise<boolean> {
+  return withPersistenceLock("opfs-tree", async () => {
     const parts = path.split("/").filter(Boolean);
-    if (parts.length === 0) {
-      // Can't delete root
-      return;
-    }
+    if (parts.length === 0) return false;
+    const files: DirectoryDeletionFiles = {
+      writeJson: async (filePath, data) => {
+        const { dir, name } = parsePath(filePath);
+        await writeAndNotify(dir, name, jsonBlob(filePath, data), false);
+      },
+      deleteFile: (filePath) => {
+        const { dir, name } = parsePath(filePath);
+        return deleteFileUnlocked(dir, name);
+      },
+    };
+    if (!(await canDelete(files))) return false;
+    try {
+      const parentPath = parts.slice(0, -1).join("/");
+      const dirName = parts[parts.length - 1];
 
-    const parentPath = parts.slice(0, -1).join("/");
-    const dirName = parts[parts.length - 1];
-
-    const parent = parentPath ? await getDirectory(parentPath) : await getRoot();
-    await parent.removeEntry(dirName, { recursive: true });
-  } catch (error) {
-    if (error instanceof DOMException && error.name === "NotFoundError") {
-      return;
+      const parent = parentPath ? await getDirectory(parentPath) : await getRoot();
+      await parent.removeEntry(dirName, { recursive: true });
+      notifyMutation(path, "delete-dir");
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === "NotFoundError")) throw error;
     }
-    throw error;
-  }
+    return true;
+  });
+}
+
+/** Another tab is wiping storage; later writes from this tab would survive the wipe. */
+export function fenceStorage(): void {
+  storageReset = true;
 }
 
 /**
  * Clear all OPFS storage.
  */
 export async function clearAll(): Promise<void> {
-  const root = await getRoot();
-
-  for await (const [name] of root.entries()) {
-    await root.removeEntry(name, { recursive: true });
-  }
+  storageReset = true;
+  // Fence every sync engine (here and in peer tabs) before the tree disappears;
+  // otherwise they would replay the local deletions against the online backup.
+  invalidateBackupSessions(true);
+  await forgetBackup().catch((error) => console.warn("Couldn't forget this browser's backup access:", error));
+  await stopPersistence();
+  await Promise.allSettled(activeWrites);
+  await withPersistenceLock("opfs-tree", async () => {
+    const root = await getRoot();
+    for await (const [name] of root.entries()) {
+      await root.removeEntry(name, { recursive: true });
+      notifyMutation(name, "delete-dir");
+    }
+  });
+  if (typeof localStorage !== "undefined") localStorage.removeItem(WORKSPACE_OWNER_KEY);
 }
 
 // ============================================================================
@@ -332,6 +510,7 @@ export async function clearAll(): Promise<void> {
 
 export interface IndexEntry {
   id: string;
+  projectId?: string;
   title?: string;
   customTitle?: string;
   customIndex?: number;
@@ -343,68 +522,63 @@ export interface IndexEntry {
  * Read the index for a collection.
  */
 export async function readIndex(collection: string): Promise<IndexEntry[]> {
-  const index = await readJson<IndexEntry[]>(`${collection}/index.json`);
-  return index || [];
+  let index: unknown;
+  try {
+    index = await readJson<unknown>(`${collection}/index.json`);
+  } catch (error) {
+    if (!(error instanceof Error && error.cause instanceof SyntaxError)) throw error;
+    return healIndex(collection, error);
+  }
+  if (index === undefined) return [];
+  if (!Array.isArray(index) || index.some((entry) => !entry || typeof entry.id !== "string" || !entry.id)) {
+    return healIndex(collection, new Error(`Invalid index in ${collection}/index.json`));
+  }
+  return index as IndexEntry[];
+}
+
+/**
+ * A damaged listing would otherwise hide every record and fail every save
+ * until the user finds "Rebuild indexes". The folders are the source of
+ * truth, so rebuild the listing from them and store it. Callers hold the
+ * collection lock, which serializes this with every other index writer.
+ */
+async function healIndex(collection: string, reason: Error): Promise<IndexEntry[]> {
+  console.warn(`Repairing ${collection}/index.json from stored records:`, reason);
+  const salvaged = await salvageIndexEntries(collection);
+  const entries = isRebuildableCollection(collection) ? await scanFolderIndex(collection, salvaged) : salvaged;
+  await writeJson(`${collection}/index.json`, entries);
+  return entries;
 }
 
 /**
  * Write the index for a collection.
  */
-export async function writeIndex(collection: string, entries: IndexEntry[]): Promise<void> {
-  await writeJson(`${collection}/index.json`, entries);
+/** Lock the complete read/modify/write, including updates from other tabs. */
+async function updateIndex(collection: string, update: (entries: IndexEntry[]) => IndexEntry[]): Promise<void> {
+  await withPersistenceLock(`index:${collection}`, async () => {
+    await writeJson(`${collection}/index.json`, update(await readIndex(collection)));
+  });
 }
 
 /**
  * Add or update an entry in the collection index.
  */
 export async function upsertIndexEntry(collection: string, entry: IndexEntry): Promise<void> {
-  const index = await readIndex(collection);
-  const existingIdx = index.findIndex((e) => e.id === entry.id);
-
-  if (existingIdx >= 0) {
-    index[existingIdx] = entry;
-  } else {
-    index.push(entry);
-  }
-
-  await writeIndex(collection, index);
+  await updateIndex(collection, (index) => [...index.filter((item) => item.id !== entry.id), entry]);
 }
 
 /**
  * Remove an entry from the collection index.
  */
 export async function removeIndexEntry(collection: string, id: string): Promise<void> {
-  const index = await readIndex(collection);
-  const filtered = index.filter((e) => e.id !== id);
-  await writeIndex(collection, filtered);
-}
-
-/**
- * Rebuild an index by scanning all files in the collection.
- * The extractMeta function should extract id, title, and updated from the data.
- */
-export async function rebuildIndex<T>(collection: string, extractMeta: (data: T) => IndexEntry): Promise<IndexEntry[]> {
-  const files = await listFiles(collection);
-  const entries: IndexEntry[] = [];
-
-  for (const file of files) {
-    if (file === "index.json") continue;
-
-    const data = await readJson<T>(`${collection}/${file}`);
-    if (data) {
-      entries.push(extractMeta(data));
-    }
-  }
-
-  await writeIndex(collection, entries);
-  return entries;
+  await updateIndex(collection, (index) => index.filter((entry) => entry.id !== id));
 }
 
 // ============================================================================
 // Storage Usage
 // ============================================================================
 
-export interface StorageEntry {
+interface StorageEntry {
   path: string;
   size: number;
 }
@@ -470,13 +644,6 @@ export function blobToDataUrl(blob: Blob, contentType?: string): Promise<string>
  */
 export function isDataUrl(str: string): boolean {
   return str.startsWith("data:");
-}
-
-/**
- * Check if a string is a blob reference (path to blob storage).
- */
-export function isBlobRef(str: string): boolean {
-  return str.startsWith("blob:");
 }
 
 /**

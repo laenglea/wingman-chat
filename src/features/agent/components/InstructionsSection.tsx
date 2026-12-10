@@ -82,7 +82,7 @@ export function InstructionsSection({ agent }: InstructionsSectionProps) {
           >
             <div className="fixed inset-0 bg-black/40 dark:bg-black/60" />
           </Transition.Child>
-          <div className="fixed inset-0 overflow-y-auto">
+          <div className="fixed inset-x-0 app-viewport overflow-y-auto">
             <div className="flex min-h-full items-center justify-center p-4">
               <Transition.Child
                 as={Fragment}
@@ -93,7 +93,7 @@ export function InstructionsSection({ agent }: InstructionsSectionProps) {
                 leaveFrom="opacity-100 scale-100"
                 leaveTo="opacity-0 scale-95"
               >
-                <Dialog.Panel className="w-full max-w-lg transform overflow-hidden rounded-xl bg-white/95 dark:bg-neutral-900/95 backdrop-blur-xl shadow-xl transition-all">
+                <Dialog.Panel className="w-full max-w-lg overflow-hidden rounded-xl bg-white/95 dark:bg-neutral-900/95 backdrop-blur-xl shadow-xl transition-all">
                   {/* Header */}
                   <div className="flex items-start justify-between px-5 py-3.5 border-b border-neutral-200/60 dark:border-neutral-800/60">
                     <div>

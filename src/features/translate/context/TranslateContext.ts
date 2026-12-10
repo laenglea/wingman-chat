@@ -1,117 +1,56 @@
-import mime from "mime";
 import { createContext } from "react";
-import { getConfig } from "@/shared/config";
-import { fileMatchesTypeList } from "@/shared/lib/fileTypes";
-import { lookupContentType } from "@/shared/lib/utils";
+import type { Language, SupportedFile, TranslatorProvider } from "../lib/languages";
+import type { WordingOption } from "../lib/wording";
+import type { Translation } from "../types/translate";
 
-// Types
-export interface SupportedFile {
-  ext: string;
-  mime: string;
-}
-
-export interface Language {
-  code: string;
-  name: string;
-}
-
-export interface ToneOption {
-  value: string;
-  label: string;
-}
-
-export interface StyleOption {
-  value: string;
-  label: string;
+/** Composer values: the open text job's, or the unsaved draft's before a job exists. */
+export interface TranslateDraft {
+  sourceText: string;
+  targetLang: string;
+  provider: string;
+  formality: string;
+  style: string;
 }
 
 export interface TranslateContextType {
-  // State
-  sourceText: string;
-  translatedText: string;
-  targetLang: string;
-  tone: string;
-  style: string;
-  isLoading: boolean;
-  selectedFile: File | null;
-  translatedFileUrl: string | null;
-  translatedFileName: string | null;
-  error: string | null;
+  translations: Translation[];
+  isLoaded: boolean;
+  /** The open job, or null while composing a new text. */
+  active: Translation | null;
+  draft: TranslateDraft;
 
-  // Data
-  selectedLanguage: Language | undefined;
-  supportedFiles: SupportedFile[];
-  supportedLanguages: Language[];
-  toneOptions: ToneOption[];
-  styleOptions: StyleOption[];
+  providers: TranslatorProvider[];
+  /** Languages of the draft's translator. */
+  languages: Language[];
+  /** File types the draft's translator accepts. */
+  files: SupportedFile[];
+  /** File types any translator accepts, for pickers and drop zones. */
+  acceptedFiles: SupportedFile[];
+  /** Formality choices for the draft's target language; empty when it has no formal and informal address. */
+  formalityOptions: WordingOption[];
+  styleOptions: WordingOption[];
 
-  // Actions
   setSourceText: (text: string) => void;
-  setTargetLang: (langCode: string) => void;
-  setTone: (tone: string) => void;
+  setTargetLang: (code: string) => void;
+  setProvider: (id: string) => void;
+  setFormality: (formality: string) => void;
   setStyle: (style: string) => void;
-  performTranslate: (langCode?: string, textToTranslate?: string, tone?: string, style?: string) => Promise<void>;
-  handleReset: () => void;
-  selectFile: (file: File) => void;
-  clearFile: () => void;
+  /** Translate the composer's text now instead of after the typing pause. */
+  translateNow: () => void;
+
+  /** Start one file job per document; the first becomes the open job. */
+  addFiles: (files: File[]) => Promise<void>;
+  open: (id: string) => void;
+  newTranslation: () => void;
+  remove: (id: string) => Promise<void>;
+  retry: (id: string) => void;
+  cancel: (id: string) => void;
+
+  /** Rewrite a job's result text with a free instruction. */
+  refine: (id: string, instruction: string) => Promise<void>;
+  /** Back to the translator's output (with the chosen formality and style). */
+  revertRefinement: (id: string) => void;
+  replaceResult: (id: string, text: string) => void;
 }
 
 export const TranslateContext = createContext<TranslateContextType | undefined>(undefined);
-
-export const supportedLanguages = (): Language[] => {
-  try {
-    const config = getConfig();
-    if (!config.translator) return [];
-    const displayNames = new Intl.DisplayNames(["en"], { type: "language" });
-
-    return config.translator.languages.map((code) => ({
-      code,
-      name: displayNames.of(code) || code.toUpperCase(),
-    }));
-  } catch {
-    // Return empty array if config is not loaded yet
-    return [];
-  }
-};
-
-// translator.files entries may be extensions (".pdf") or MIME types ("application/pdf").
-export const supportedFiles = (): SupportedFile[] => {
-  try {
-    const config = getConfig();
-    if (!config.translator) return [];
-    return (config.translator.files || []).flatMap((entry) => {
-      if (entry.startsWith(".")) {
-        return [{ ext: entry, mime: lookupContentType(entry) ?? "" }];
-      }
-      const ext = mime.getExtension(entry);
-      return [{ ext: ext ? `.${ext}` : entry, mime: entry }];
-    });
-  } catch {
-    return [];
-  }
-};
-
-export const isSupportedFile = (file: File): boolean => {
-  try {
-    const config = getConfig();
-    return !!config.translator && fileMatchesTypeList(file.name, file.type, config.translator.files || []);
-  } catch {
-    return false;
-  }
-};
-
-export const toneOptions = (): ToneOption[] => [
-  { value: "", label: "Default" },
-  { value: "enthusiastic", label: "Enthusiastic" },
-  { value: "friendly", label: "Friendly" },
-  { value: "confident", label: "Confident" },
-  { value: "diplomatic", label: "Diplomatic" },
-];
-
-export const styleOptions = (): StyleOption[] => [
-  { value: "", label: "Default" },
-  { value: "simple", label: "Simple" },
-  { value: "business", label: "Business" },
-  { value: "academic", label: "Academic" },
-  { value: "casual", label: "Casual" },
-];

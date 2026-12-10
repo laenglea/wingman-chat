@@ -1,17 +1,18 @@
 import { Check, ShieldAlert, ShieldQuestion } from "lucide-react";
-import { useChat } from "@/features/chat/hooks/useChat";
+import { useChatActions, useChatRunState } from "@/features/chat/hooks/useChat";
 import { cn } from "@/shared/lib/cn";
 import type { RiskSeverity } from "@/shared/types/elicitation";
 import { useLayout } from "@/shell/hooks/useLayout";
 
 export function ChatConsentBackdrop() {
-  const { pendingConsent } = useChat();
+  const { pendingConsent } = useChatRunState();
   if (!pendingConsent) return null;
   return <div className="fixed inset-0 z-[60] bg-white/60 dark:bg-black/60 backdrop-blur-[2px] pointer-events-auto" />;
 }
 
 export function ChatConsentBanner() {
-  const { pendingConsent, resolveConsent } = useChat();
+  const { pendingConsent } = useChatRunState();
+  const { resolveConsent } = useChatActions();
   const { layoutMode } = useLayout();
   if (!pendingConsent) return null;
 
@@ -20,7 +21,7 @@ export function ChatConsentBanner() {
   const Icon = isRisk ? ShieldAlert : ShieldQuestion;
 
   return (
-    <div className="pointer-events-auto fixed inset-x-0 bottom-0 z-[60] bg-neutral-50/85 dark:bg-neutral-950/85 backdrop-blur-sm border-t border-neutral-200/60 dark:border-neutral-800/60 shadow-[0_-4px_12px_-4px_rgba(0,0,0,0.08)]">
+    <div className="pointer-events-auto fixed inset-x-0 bottom-(--app-keyboard) z-[60] bg-neutral-50/85 dark:bg-neutral-950/85 backdrop-blur-sm border-t border-neutral-200/60 dark:border-neutral-800/60 shadow-[0_-4px_12px_-4px_rgba(0,0,0,0.08)]">
       <div
         className={cn(
           "px-3 pt-5 pb-10 relative",
