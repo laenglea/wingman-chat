@@ -141,7 +141,7 @@ const SUPPORTED_TYPES = [
 
 type ConverterKind = "text" | "builtin" | "backend" | null;
 
-function converterKind(file: File, textTypes?: string[], extraTypes?: string[]): ConverterKind {
+function converterKind(file: Pick<File, "name" | "type">, textTypes?: string[], extraTypes?: string[]): ConverterKind {
   const name = file.name.toLowerCase();
   const type = file.type;
 
@@ -159,6 +159,12 @@ function converterKind(file: File, textTypes?: string[], extraTypes?: string[]):
 
   // Unknown untyped files (for example README) retain the plain-text fallback.
   return !type && !inferredType ? "text" : null;
+}
+
+/** Whether a binary file is a document convertFileToText extracts, built in or through the configured extractor. */
+export function extractsDocumentText(name: string, type = ""): boolean {
+  const kind = converterKind({ name, type }, undefined, getConfig().extractor?.files);
+  return kind === "builtin" || kind === "backend";
 }
 
 /** All accepted file types (SUPPORTED_TYPES + text files + extractor files from config). */
@@ -195,7 +201,7 @@ async function convert(file: File, requestOptions: ClientRequestOptions): Promis
   const overExtractLimit = extractLimit != null && file.size > extractLimit;
 
   // Try API extraction first for non-text builtin types
-  if (config.extractor && kind === "builtin" && !overExtractLimit) {
+  if (kind === "builtin" && !overExtractLimit) {
     try {
       const text = await config.client.extractText(file, requestOptions);
       requestOptions.signal?.throwIfAborted();

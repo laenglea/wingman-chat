@@ -10,7 +10,7 @@ import { useArtifacts } from "./useArtifacts";
 import { useArtifactsProvider } from "./useArtifactsProvider";
 
 const fixture = vi.hoisted(() => ({
-  config: { artifacts: { bridge: false, duckdb: false } as { bridge: boolean; duckdb: boolean } | undefined },
+  config: { artifacts: { bridge: false, duckdb: false } },
   files: new Map<string, string>(),
   getArtifactNativeFile: vi.fn(),
   readArtifact: vi.fn(),
@@ -19,6 +19,7 @@ const fixture = vi.hoisted(() => ({
   archiveArtifactRevision: vi.fn(),
 }));
 vi.mock("@/shared/config", () => ({ getConfig: () => fixture.config }));
+vi.mock("@/shared/hooks/useModelFeatures", () => ({ useModelFeatures: () => ({ canvas: false }) }));
 vi.mock("@/shared/lib/opfs", () => ({
   getArtifactNativeFile: fixture.getArtifactNativeFile,
   readArtifact: fixture.readArtifact,
@@ -33,7 +34,7 @@ vi.mock("../lib/artifactValidators", () => ({ ARTIFACT_VALIDATORS: [] }));
 
 let root: Root;
 let artifacts: ArtifactsContextType;
-let provider: ToolProvider | null;
+let provider: ToolProvider;
 let unregisterPanel: () => void;
 function Harness() {
   artifacts = useArtifacts();
@@ -112,14 +113,12 @@ function holdFileLookup() {
 }
 
 describe("artifacts_open", () => {
-  it("is available whenever artifacts are enabled and preserves manual controls", async () => {
+  it("is always available and preserves manual controls", async () => {
     openTool();
-    expect(provider?.instructions).toContain(
-      "If artifacts_open is available, use it on the finished file after saving and before replying",
-    );
-    expect(provider?.instructions).toContain(
-      "For files without a preview and intermediate files, use artifacts_open only when the user asks",
-    );
+    // The tool owns its trigger rule, so agents that are not offered the tool never read it.
+    expect(openTool().description).toContain("Before replying, open the finished file");
+    expect(openTool().description).toContain("open intermediate files only when asked");
+    expect(provider?.instructions).not.toContain("artifacts_open");
     expect(provider?.runtimeContext).toContain("panel_open: false");
     expectClosed();
     await act(async () => {
@@ -130,14 +129,11 @@ describe("artifacts_open", () => {
     expect(artifacts.showArtifactsDrawer).toBe(true);
     expect(provider?.runtimeContext).toContain("panel_open: true");
   });
-  it("is not offered when artifacts are disabled", async () => {
-    fixture.config.artifacts = undefined;
-    await render("disabled");
-    expect(provider).toBeNull();
-  });
   it("opens a normalized existing path explicitly and repeated calls do not toggle or write", async () => {
     expectClosed();
-    expect(await open(" /home/user/./note.md ")).toEqual([{ type: "text", content: "Opened artifact: /note.md." }]);
+    expect(await open(" /home/user/./note.md ")).toEqual([
+      { type: "text", content: "Opened artifact: /home/user/note.md." },
+    ]);
     await open();
     expect(artifacts.activeFile).toBe("/note.md");
     expect(artifacts.showArtifactsDrawer).toBe(true);
@@ -190,7 +186,7 @@ describe("artifacts_open", () => {
       { type: "text", content: JSON.stringify({ error: "The originating chat is no longer active." }) },
     ]);
     expectClosed();
-    expect(await open()).toEqual([{ type: "text", content: "Opened artifact: /note.md." }]);
+    expect(await open()).toEqual([{ type: "text", content: "Opened artifact: /home/user/note.md." }]);
   });
   it("does not open after navigation away and back during a file check", async () => {
     const original = artifacts.fs;
@@ -228,11 +224,13 @@ describe("artifacts_open", () => {
     expect(setError).toHaveBeenCalledWith({ code: "ARTIFACT_OPEN_ERROR", message });
     expectClosed();
   });
-  it("does not automatically open when existing create/edit tools are used", async () => {
-    const create = provider!.tools.find((tool) => tool.name === "artifacts_create")!;
+  it("does not automatically open when the edit tool creates or changes a file", async () => {
     const edit = provider!.tools.find((tool) => tool.name === "artifacts_edit")!;
     await act(async () => {
-      await create.execute({ path: "/new.md", content: "Original sentence." }, execution());
+      await edit.execute(
+        { edits: [{ path: "/new.md", old_string: "", new_string: "Original sentence." }] },
+        execution(),
+      );
       await edit.execute({ edits: [{ path: "/new.md", old_string: "Original", new_string: "Revised" }] }, execution());
     });
     expect(fixture.files.get("/new.md")).toBe("Revised sentence.");

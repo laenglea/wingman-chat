@@ -32,8 +32,9 @@ frontend.
 - `@tanstack/react-query` owns remote inventories: the model catalog, MCP
   availability and the skill template index. One shared `QueryClient`
   (`src/shared/lib/queryClient.ts`) serves hooks and helper calls alike, so
-  `resolveModel` and the pickers read the same cached list, refreshed on focus,
-  reconnect and age.
+  `resolveModel`, `useModelFeatures` and the pickers read the same cached list,
+  refreshed on focus, reconnect and age. That list decides which model-backed
+  features exist (see [model catalogue](model-catalog.md)).
 - MCP apps use `AppFrame` and `AppBridge` from `@mcp-ui/client`, the renderer used
   by TanStack's `MCPAppResource`. It owns iframe initialization and delivery of
   initial tool input and results.
@@ -142,6 +143,18 @@ tool results, including empty results. One-shot interpreter
 their own prompt and no tools. Noninteractive callers collect messages using
 TanStack's `StreamProcessor`; they do not create an interactive `ChatClient`.
 
+TanStack starts a turn's server tools together, in call order. `streamRun`
+orders them with a scheduler: tools marked `parallel` overlap with their
+`parallel` neighbours, and any other call waits for every earlier call and
+holds back the calls after it, as wingman-agent does with read-only effects.
+Artifact, project, repository and skill lookups, `list_skills`, the internet
+server, MCP tools annotated `readOnlyHint`, and `create_image`, which writes
+only new files that later calls cannot know, are parallel. Edits, scripts,
+`project_copy`, `ask_questions`, `artifacts_open` and other MCP tools keep
+their call order, so a script sees a copy, image or MCP change requested
+before it. The per-chat workspace lock already serializes every artifact
+operation in request order. Delegated agents are not scheduled.
+
 `AgentRunController` and its parallel lifecycle event protocol have been removed.
 Chat progress follows native middleware callbacks and stream chunks. Tool-result
 cleanup uses `onToolPhaseComplete.results` instead of scanning the transcript.
@@ -216,6 +229,7 @@ The application-owned metadata fields are:
 | UI resource `meta`          | `appDisplayMode`          | Initial display preference; the handshake defines supported modes.                    |
 | UI resource `meta`          | `mcpResult`               | Original content, structured content, private metadata and error flag for the widget. |
 | Chat `metadata`             | `@tanstack/ai-compaction` | Middleware checkpoints, scoped by thread and child.                                   |
+| Chat `metadata`             | `@tanstack/ai-compaction:usage` | Provider usage of the last model call, which the next check counts from.        |
 
 TanStack and adapters also retain their own protocol metadata, such as provider
 tool-call identifiers and `metadata.tanstack` wire state. These are library-owned.
@@ -280,12 +294,13 @@ already-loaded markers. Saved `read_skill` results remain readable; their plugin
 argument is used to distinguish legacy identities. New calls use `load_skill`
 with `name`, and `read_skill_resource` with `skill` and `path`.
 
-`execute_script` accepts inline `code` with an explicit `language` (`python`,
-`javascript`, or `bash`), or `path` to an artifact or selected skill resource
-(including qualified plugin resources). File scripts detect the runtime from a
-recognized shebang, then the extension (`.py`, `.js`/`.mjs`/`.cjs`, `.sh`/`.bash`);
-`language` overrides detection. Source syntax is never guessed. Optional `args`
-supplies script arguments without shell parsing.
+`execute_script` always takes a `language` (`python`, `javascript`, or `bash`)
+with either inline `code` or `path` to an artifact or selected skill resource
+(including qualified plugin resources). A file script uses its recognized
+shebang, then its extension (`.py`, `.js`/`.mjs`/`.cjs`, `.sh`/`.bash`);
+`language` decides only when the file has neither, so a guess for a script the
+model has not read cannot run it in the wrong runtime. Source syntax is never
+guessed. Optional `args` supplies script arguments without shell parsing.
 Resource resolution happens after mounting the selected files; an existing
 artifact at the same path retains precedence. Mounted resource files are removed
 from the committed snapshot, so execution does not edit the skill bundle.
@@ -301,6 +316,26 @@ Repository, project read and skill tools can also be called this way. Tools
 that acquire the workspace lock use the direct chat path. Scripts access their
 mounted files through the runtime's filesystem. An editor Run has an empty tool catalog.
 
+All three interpreters start in `/home/user` with that directory as `HOME`.
+File tools, attachment references, script metadata and helpers use the same
+absolute paths. For example, `data/sales.csv` and `/home/user/data/sales.csv`
+name one file at startup. Selected skills appear under `/home/user/skills/`.
+`/tmp/` is scratch space for one execution. An artifact in a folder called
+`tmp` remains available at `/home/user/tmp/`.
+
+The workspace transaction keeps storage keys such as `/data/sales.csv`.
+Each worker mounts a snapshot and returns file contents on success. The host
+removes injected skill files and commits the snapshot, including deletions,
+under the chat's workspace lock. Python reuses loaded packages while resetting
+the workspace and scratch files between runs. Python and Bash compare bytes
+to preserve unchanged files even when a script restores older timestamps.
+
+For compatibility, file tools, helpers and the JavaScript VFS accept old
+artifact keys. Native Python and Bash file operations treat a leading slash
+as the runtime root. A new file left under a previously absent top-level
+name can be recovered on success. A conflict with an input or another output
+fails the run and reports the workspace path to use.
+
 Python file scripts receive `__file__`, their own `__main__` module, `sys.argv`,
 and sibling imports. The loader inspects the entry script and its static local
 imports for bundled dependencies before execution; it does not execute modules
@@ -312,8 +347,7 @@ JavaScript scripts receive `process.argv`, `__filename` and `__dirname`, with
 resources available through `vfs`. They retain the existing browser runtime:
 no Node module loader or Code Mode dependency is involved.
 
-Bash uses just-bash in a fresh worker with its virtual filesystem rooted at
-`/home/user/`. File scripts receive `$0` and literal positional arguments and can
+Bash uses just-bash in a fresh worker. File scripts receive `$0` and literal positional arguments and can
 invoke `bash`/`sh` scripts. Use `$(dirname "$0")` for adjacent resources; the
 current just-bash version does not reliably populate `BASH_SOURCE`. Shell
 state resets each run. Successful snapshots commit text and binary file
@@ -419,7 +453,12 @@ next reconciliation.
 [withCompaction](https://tanstack.com/ai/latest/docs/advanced/compaction) checks
 provider context before each model call, including after tool output. Its
 `clearToolResults()` strategy runs first, followed by `summarizeOldest()` when
-needed. Summaries use native `chat()` and telemetry. The configured model and
+needed. The check counts from the usage the provider reported for the previous
+model call (`countTokens: "usage"`) and estimates only the messages added since,
+so instructions, tool definitions and tokenizer differences are in the count.
+Before a thread's first model call, after an edit to covered history, and for a
+provider that reports no input usage, the estimate applies. Summaries use
+native `chat()` and telemetry. The configured model and
 threshold remain respected; disabling compaction disables these strategies.
 The full saved transcript stays intact. The native token estimator receives the
 same text descriptions of tool media as the provider, so binary bytes do not
@@ -447,9 +486,15 @@ handles provider-only request preparation, progress display, and rich tool
 metadata. A small policy keeps loaded skill instructions when
 compaction removes their original tool result: native skill activation is
 deduplicated within a run. Compaction and this policy also run in native children,
-with each child's cancellation signal. Compaction uses the framework's estimates
-and recent-message retention; it does not guarantee that an oversized latest
-request fits, and no reactive overflow retry is performed.
+with each child's cancellation signal. The strategies choose what to keep by the
+framework's estimates and recent-message retention, which does not guarantee
+that an oversized latest request fits. When the provider rejects a request as
+too long for its context window, the middleware compacts and repeats that model
+call once. The strategies are composed as in `@tanstack/ai-compaction` 1.1.1
+(`escalate` in `chatCompaction.ts`): 1.1.0 skips every strategy while the
+estimate is under the budget, which left both a provider count over the budget
+and the overflow retry without effect. Replace `escalate` with
+`composeStrategies` once 1.1.1 can be installed.
 
 The [agentic cycle](https://tanstack.com/ai/latest/docs/chat/agentic-cycle) is
 TanStack's `chat()` loop with `maxIterations(100)`, tool validation, and execution.
@@ -512,7 +557,7 @@ caps. The catalog cap is disabled; the following other bounds apply independentl
 | Skill metadata              | Name: 64 characters; description: 1,024 characters                  | Wingman's skill parser and shipped-skill validator enforce the file format.                                                                                                                                                                                                                                           |
 | Agent loop                  | 100 model turns per run                                             | `agent.ts` overrides TanStack's default of 5. One turn can contain multiple tool calls.                                                                                                                                                                                                                               |
 | Output tokens               | Chat: 64,000; titles: 8,000; other structured extraction: 16,000    | Wingman defaults for models with a known output capacity. Explicit budgets are clamped to that capacity; `0` omits the request budget.                                                                                                                                                                                |
-| History compaction          | Model-dependent threshold: 100,000–272,000 estimated tokens         | Enabled when `chat.compaction` is configured. Model/deployment overrides apply; `0` disables it. TanStack preserves about half the budget as recent messages and 3 recent tool results with our chosen strategies. This is not a hard context-window guarantee and does not count the system catalog or tool schemas. |
+| History compaction          | Model-dependent threshold: 90,000–272,000 tokens         | Enabled when `chat.compaction` is configured. Model/deployment overrides apply; `0` disables it. TanStack preserves about half the budget as recent messages and 3 recent tool results with our chosen strategies. The count starts from provider-reported usage, which includes instructions and tool schemas; the first model call of a thread is estimated without them. This is not a hard context-window guarantee. |
 | MCP tool discovery          | 100 pages                                                           | TanStack throws if tool-list pagination exceeds the cap or repeats a cursor. This limits pages, not the number of tools.                                                                                                                                                                                              |
 | MCP requests                | Tool calls: 15 minutes; other requests: 60 seconds by default       | Wingman's native MCP bridge explicitly extends tool calls and requests progress. Progress does not reset the deadline. Other requests use the MCP SDK default.                                                                                                                                                        |
 | Text SDK requests           | 5 minutes to response headers per attempt; 2 automatic retries      | The native SDK clears its timeout at response headers. Streaming has no duration or inactivity limit; Stop and caller-provided abort signals cancel it. A tool call does not consume the next model request's header deadline. Embedding requests explicitly disable retries.                                         |

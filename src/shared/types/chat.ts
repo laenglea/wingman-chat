@@ -62,6 +62,8 @@ export type Model = {
   maxOutputTokens?: number;
   outputTokenBudget?: number;
   compactThreshold?: number;
+  /** Whether the chat model accepts images. Config wins, then known text-only families; others accept them. */
+  supportsVision?: boolean;
 
   /**
    * Renderer (image) model capabilities, mirroring `supportedEfforts` for chat:
@@ -146,6 +148,9 @@ export type Tool = Omit<WorkspaceTool, "inputSchema"> & {
       };
   title?: string;
   icon?: string;
+  /** Safe to overlap with neighbouring parallel calls of the same turn: lookups, and
+   * writes that no later call can depend on. Other calls run one at a time in call order. */
+  parallel?: boolean;
   /** Chat uses a native defineAgent; execute remains the realtime tool boundary. */
   subagent?: {
     /** Defaults to the caller's model. */
@@ -214,8 +219,8 @@ export type ToolDisplay = {
     /** Hide the preview entirely (the label already carries the detail). */
     suppressPreview?: boolean;
   };
-  /** Expanded input blocks; return `[]` to hide input, omit to fall back to generic arguments. */
-  input?: (args: Record<string, unknown> | null) => ToolDisplayBlock[];
+  /** Expanded input blocks; return `[]` to hide input, `null` or omit to fall back to generic arguments. */
+  input?: (args: Record<string, unknown> | null) => ToolDisplayBlock[] | null;
   /** Expanded success output; return `null` to fall back to generic result rendering. */
   output?: (result: ContentPart[], args?: Record<string, unknown> | null) => ToolDisplayBlock | null;
 };
